@@ -1,8 +1,7 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from io import BytesIO
-import os
+from io import BytesIO, StringIO
 
 # --- Optimisations de performance Pandas (Copy-on-Write / Lazy Evaluation) ---
 # Active le mode zéro-copie paresseux de Pandas pour des performances et une mémoire optimales
@@ -28,17 +27,28 @@ st.sidebar.header("Ajouter / Supprimer / Importer")
 # ------------------------------------------------------------
 @st.cache_data
 def load_data(file):
-    if file.name.endswith(".csv"):
-        return pd.read_csv(file)
-    else:
+    if not file.name.lower().endswith(".csv"):
         return pd.read_excel(file)
+
+    # Excel en français enregistre les CSV avec « ; », la virgule décimale et l'encodage Windows
+    contenu = file.getvalue()
+    try:
+        texte = contenu.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        texte = contenu.decode("cp1252")
+    separateur = ";" if ";" in texte.split("\n", 1)[0] else ","
+    return pd.read_csv(StringIO(texte), sep=separateur, decimal="," if separateur == ";" else ".")
 
 uploaded_file = st.sidebar.file_uploader(
     "Importer un fichier (CSV ou Excel) avec Cause + Occurrence",
     type=["csv", "xlsx"]
 )
 
-if uploaded_file is not None:
+# Streamlit réexécute le script à chaque action : un fichier n'est importé qu'une fois,
+# sinon les causes supprimées reviendraient aussitôt.
+if uploaded_file is None:
+    st.session_state.pop("fichier_importe", None)
+elif st.session_state.get("fichier_importe") != uploaded_file.file_id:
     try:
         df_import = load_data(uploaded_file).copy()
 
@@ -46,13 +56,25 @@ if uploaded_file is not None:
         if not {"Cause", "Occurrence"}.issubset(df_import.columns):
             st.sidebar.error("Le fichier doit contenir les colonnes : 'Cause' et 'Occurrence'")
         else:
+            df_import = df_import[["Cause", "Occurrence"]].dropna()
             df_import["Cause"] = df_import["Cause"].astype(str).str.strip()
             df_import["Occurrence"] = df_import["Occurrence"].astype(float)
+            df_import = df_import[df_import["Cause"] != ""]
+            if (df_import["Occurrence"] < 0).any():
+                raise ValueError("les occurrences ne peuvent pas être négatives")
+
+            # Une cause présente sur plusieurs lignes est cumulée
+            cle = df_import["Cause"].str.lower()
+            df_import = df_import.groupby(cle, sort=False).agg({"Cause": "first", "Occurrence": "sum"})
 
             existing = st.session_state.data["Cause"].str.lower().tolist()
-            df_import = df_import[~df_import["Cause"].str.lower().isin(existing)]
+            df_import = df_import[~df_import.index.isin(existing)]
 
-            st.session_state.data = pd.concat([st.session_state.data, df_import], ignore_index=True)
+            if st.session_state.data.empty:
+                st.session_state.data = df_import.reset_index(drop=True)
+            else:
+                st.session_state.data = pd.concat([st.session_state.data, df_import], ignore_index=True)
+            st.session_state.fichier_importe = uploaded_file.file_id
             st.sidebar.success("Importation réussie !")
     except Exception as e:
         st.sidebar.error(f"Erreur d’importation : {e}")
@@ -73,7 +95,10 @@ if submit:
             st.sidebar.warning(f"La cause '{cause_clean}' existe déjà.")
         else:
             new_row = pd.DataFrame([{"Cause": cause_clean, "Occurrence": float(occ_in)}])
-            st.session_state.data = pd.concat([st.session_state.data, new_row], ignore_index=True)
+            if st.session_state.data.empty:
+                st.session_state.data = new_row
+            else:
+                st.session_state.data = pd.concat([st.session_state.data, new_row], ignore_index=True)
             st.sidebar.success(f"Cause '{cause_clean}' ajoutée avec succès !")
             st.rerun()
 
@@ -102,6 +127,9 @@ df = df.dropna(subset=["Occurrence"])
 if df.empty:
     st.warning("Aucune occurrence valide trouvée.")
     st.stop()
+if df["Occurrence"].sum() <= 0:
+    st.warning("Toutes les occurrences sont à zéro : le Pareto ne peut pas être calculé.")
+    st.stop()
 df = df.sort_values(by="Occurrence", ascending=False).reset_index(drop=True)
 
 # --- Calcul Pareto ---
@@ -118,11 +146,9 @@ def fig_to_png_bytes(figure):
     buf.seek(0)
     return buf
 
-# --- Calcul Top causes (cumul ≤ 80%) ---
-cum_pct = df["% Cum"]
-top_count = cum_pct[cum_pct <= 0.8].index.max() + 1
-if pd.isna(top_count) or top_count == 0:
-    top_count = 1
+# --- Calcul Top causes : les plus petites en nombre qui atteignent 80% ---
+# (la tolérance absorbe les erreurs d'arrondi du cumul)
+top_count = int((df["% Cum"] < 0.8 - 1e-9).sum()) + 1
 
 # --- Graphe Pareto (⚡ Lazy Import de Matplotlib à la demande) ---
 st.subheader("📉📈 Diagramme de Pareto")
@@ -236,12 +262,6 @@ def generate_word_report(df, png_top_bytes, top_count, title):
     from docx import Document
     from docx.shared import Inches
 
-    tmp_top = "pareto_top_temp.png"
-
-    with open(tmp_top, "wb") as f:
-        png_top_bytes.seek(0)
-        f.write(png_top_bytes.read())
-
     doc = Document()
     doc.add_heading(f"Rapport d'Analyse Pareto – {title}", level=1)
 
@@ -254,15 +274,14 @@ def generate_word_report(df, png_top_bytes, top_count, title):
     doc.add_paragraph(f"- Elles couvrent {cover_top_percent:.1f}% des occurrences")
 
     doc.add_heading("2. Graphique Top causes", level=2)
-    doc.add_picture(tmp_top, width=Inches(6))
+    png_top_bytes.seek(0)
+    doc.add_picture(png_top_bytes, width=Inches(6))
 
     doc.add_heading("3. Interprétation", level=2)
     doc.add_paragraph(
         "Les causes principales (top causes) doivent être traitées en priorité "
         "car elles génèrent la majorité du problème."
     )
-
-    os.remove(tmp_top)
 
     out = BytesIO()
     doc.save(out)
@@ -376,7 +395,7 @@ st.components.v1.html("""
   <h1 style="color:white; text-shadow: 2px 2px 5px black;"> Analyse Pareto – AR Effect</h1>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r152/three.min.js"></script>
+<script src="https://unpkg.com/three@0.152.2/build/three.min.js"></script>
 <script>
   // 1️⃣ Création scène, caméra et renderer
   const scene = new THREE.Scene();
